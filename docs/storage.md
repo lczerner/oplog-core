@@ -1,0 +1,34 @@
+# Storage
+
+`Storage` (`src/storage/types.ts`) is the interface to the shared folder. The adapters are:
+
+| Adapter | Import | Use |
+|---|---|---|
+| `FsaStorage` | `oplog-core` | Browser, File System Access API |
+| `MemoryStorage` | `oplog-core` | Tests |
+| `NodeFsStorage` | `oplog-core/node-fs` | Node only |
+
+## Paths
+
+Paths are relative to the shared root and use `/`. The adapters refuse empty segments, `.`, `..`, `\`, `:` and a leading `/`.
+
+## Writes
+
+- `writeNew()` and `writeNewBytes()` create a new file. They fail with `FileExistsError` if the file exists.
+- `remove()` is only for content-addressed blobs.
+- The browser adapter uses a Web Lock for each new file, so that 2 tabs cannot write the same file at the same time.
+
+### Failed writes
+
+A failed write can leave an empty or partial file. The adapters do not delete it, because a delete by path can remove the op of another writer.
+
+- For op and checkpoint files, the engine skips such a file and the writer takes the next free number.
+- For a file at a fixed path (trust root, enrollment request, blob `files/<sha256>`), nothing skips the file. A retry then gives `FileExistsError`, but the content can be incomplete. **The caller must read the file and check its content.**
+- The Node adapter is not atomic for a reader: a reader can see a partial file while the write continues. The engine reads a file with a parse error again in a quick scan.
+
+## Reads
+
+- `read()` and `readBytes()` accept `{ maxBytes }`. The value must be a non-negative safe integer, or the adapter throws `RangeError`.
+- If the file is larger, the adapter throws `FileTooLargeError` and does not read the content into memory.
+- A file that does not exist, or a folder at the path, gives null.
+- All adapters decode text as UTF-8 and remove a UTF-8 BOM.
