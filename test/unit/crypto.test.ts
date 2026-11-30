@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026, Lukáš Czerner <lukas@czerner.cz>
 import {
-  decryptJson, encryptJson, fingerprint, generateAesKey, generateSigningKey, importPublicKey, keyIdFromPublicKey,
-  signBytes, unwrapAesKey, unwrapSigningKey, verifyBytes, wrapAesKey, wrapSigningKey, WrongPassphraseError, deriveKek, newKdfParams,
-  PBKDF2_MIN_ITERATIONS,
+  createMasterKeyFile, decryptJson, encryptJson, fingerprint, generateAesKey, generateSigningKey, importPublicKey, keyIdFromPublicKey,
+  signBytes, unwrapAesKey, verifyBytes, wrapAesKey, deriveKek, newKdfParams, PBKDF2_MIN_ITERATIONS,
 } from '../../src/crypto';
 import { b64u, base32, fromB64u, utf8 } from '../../src/encoding';
 import { nameUuid, uuidv7 } from '../../src/ids';
@@ -52,29 +51,9 @@ describe('Ed25519 signatures', () => {
   });
 });
 
-describe('key file wrapping', () => {
-  it('wraps with a passphrase and unwraps into a non-extractable key', async () => {
-    const k = await generateSigningKey();
-    const file = await wrapSigningKey(k, 'správné heslo', 'Test User', new Date('2026-01-01T00:00:00Z'), 'test-key', PBKDF2_MIN_ITERATIONS);
-    expect(file.kdf.iterations).toBe(PBKDF2_MIN_ITERATIONS);
-    expect(JSON.stringify(file)).not.toContain('PRIVATE');
-    const { privateKey } = await unwrapSigningKey(file, 'správné heslo', 'test-key');
-    expect(privateKey.extractable).toBe(false);
-    await expect(crypto.subtle.exportKey('pkcs8', privateKey)).rejects.toThrow();
-    const sig = await signBytes(privateKey, utf8('x'));
-    expect(await verifyBytes(await importPublicKey(k.publicKey), sig, utf8('x'))).toBe(true);
-    await expect(unwrapSigningKey(file, 'wrong', 'test-key')).rejects.toBeInstanceOf(WrongPassphraseError);
-  });
-
-  it('does not accept the key file of another app', async () => {
-    const k = await generateSigningKey();
-    const file = await wrapSigningKey(k, 'p', 'n', new Date(), 'app-a-key', PBKDF2_MIN_ITERATIONS);
-    await expect(unwrapSigningKey(file, 'p', 'app-b-key')).rejects.toThrow('unsupported key file');
-  });
-
-  it('uses 600 000 PBKDF2 iterations by default', async () => {
-    const k = await generateSigningKey();
-    const file = await wrapSigningKey(k, 'p', 'n', new Date(), 'test-key');
+describe('passphrase key and cache key', () => {
+  it('a master key file uses 600 000 PBKDF2 iterations by default', async () => {
+    const file = await createMasterKeyFile('p', 'n', new Date());
     expect(file.kdf.iterations).toBe(600_000);
   });
 

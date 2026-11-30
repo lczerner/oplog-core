@@ -69,7 +69,7 @@ const INVISIBLE_ASTRAL = /\uDB40[\uDC00-\uDC7F\uDD00-\uDDEF]|\uD834[\uDD73-\uDD7
 export const hasVisibleChar = (s: string): boolean => VISIBLE.test(s.replace(INVISIBLE_ASTRAL, ''));
 
 /**
- * True if `name` is a valid display name (of a key file or an enrollment request): 1 to 200
+ * True if `name` is a valid display name (of a master key file or an enrollment request): 1 to 200
  * characters, no control and no bidirectional format characters (the single-line text rule), and at
  * least 1 visible character (hasVisibleChar). An admin sees this name, so it must not look different
  * from its content.

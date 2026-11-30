@@ -15,9 +15,9 @@ const subtle = (): SubtleCrypto => {
 
 export const SIG_ALG = 'Ed25519' as const;
 export const PBKDF2_ITERATIONS = 600_000;
-/** The minimum PBKDF2 iteration count that the library accepts in a key file and in deriveKek. */
+/** The minimum PBKDF2 iteration count that the library accepts in a master key file and in deriveKek. */
 export const PBKDF2_MIN_ITERATIONS = 100_000;
-/** The maximum PBKDF2 iteration count. A larger count in a damaged or forged key file can stop the app for hours. */
+/** The maximum PBKDF2 iteration count. A larger count in a damaged or forged master key file can stop the app for hours. */
 export const PBKDF2_MAX_ITERATIONS = 10_000_000;
 /** The minimum and maximum length of a PBKDF2 salt in bytes. */
 export const PBKDF2_MIN_SALT_BYTES = 16;
@@ -69,7 +69,7 @@ export function fingerprint(keyId: string): string {
 }
 
 export interface GeneratedKey {
-  privateKey: CryptoKey; // extractable, only so that it can be wrapped one time
+  privateKey: CryptoKey; // extractable: for demo data and tests. The keys of users come from deriveAppKey.
   publicKey: string; // raw, base64url
   keyId: string;
 }
@@ -264,7 +264,7 @@ export async function verifyBytes(publicKey: CryptoKey, sigB64u: string, data: U
   }
 }
 
-// ---- Passphrase wrapping (key file and cache key) -----------------------------
+// ---- Passphrase key (master key file) ---------------------------------------------
 
 export interface KdfParams {
   name: 'PBKDF2';
@@ -307,95 +307,9 @@ export const newKdfParams = (iterations = PBKDF2_ITERATIONS): KdfParams => ({
   salt: b64u(randomBytes(16)),
 });
 
-/**
- * Key file format v1 (saved by the user in a personal location).
- * `format` names the app (for example "mytasker-key"), so that the key file
- * of 1 app is not accepted by another app.
- */
-export interface KeyFile {
-  format: string;
-  v: 1;
-  alg: typeof SIG_ALG;
-  keyId: string;
-  publicKey: string;
-  displayName: string;
-  createdAt: string;
-  kdf: KdfParams;
-  wrap: { name: 'AES-GCM'; iv: string };
-  wrappedKey: string; // PKCS#8, AES-GCM encrypted
-}
-
-export async function wrapSigningKey(
-  key: GeneratedKey,
-  passphrase: string,
-  displayName: string,
-  now: Date,
-  format: string,
-  iterations = PBKDF2_ITERATIONS,
-): Promise<KeyFile> {
-  if (!Number.isSafeInteger(iterations) || iterations < PBKDF2_MIN_ITERATIONS || iterations > PBKDF2_MAX_ITERATIONS)
-    throw new RangeError(`PBKDF2 iterations must be ${PBKDF2_MIN_ITERATIONS} to ${PBKDF2_MAX_ITERATIONS}`);
-  // The enrollment refuses an invalid name, so a key file must not have one.
-  if (!isValidDisplayName(displayName)) throw new RangeError('invalid display name');
-  const kdf = newKdfParams(iterations);
-  const kek = await deriveKek(passphrase, kdf);
-  const iv = randomBytes(12);
-  const wrapped = new Uint8Array(await subtle().wrapKey('pkcs8', key.privateKey, kek, { name: 'AES-GCM', iv: buf(iv) }));
-  return {
-    format,
-    v: 1,
-    alg: SIG_ALG,
-    keyId: key.keyId,
-    publicKey: key.publicKey,
-    displayName,
-    createdAt: now.toISOString(),
-    kdf,
-    wrap: { name: 'AES-GCM', iv: b64u(iv) },
-    wrappedKey: b64u(wrapped),
-  };
-}
-
 export class WrongPassphraseError extends Error {
   constructor() {
     super('wrong passphrase or damaged key file');
-  }
-}
-
-/**
- * Unwraps the key file into a NON-extractable signing key. Throws Error('unsupported key file'),
- * before the slow key derivation, in these cases: the file is for another format; the KDF parameters
- * are not acceptable (isAcceptableKdf); `wrap.name` is not "AES-GCM"; the public key is not
- * acceptable (isAcceptableEd25519PublicKey); the keyId is not the keyId of the public key.
- */
-export async function unwrapSigningKey(file: KeyFile, passphrase: string, format: string): Promise<{ privateKey: CryptoKey; kek: CryptoKey }> {
-  if (typeof file !== 'object' || file === null || file.format !== format || file.v !== 1 || file.alg !== SIG_ALG) throw new Error('unsupported key file');
-  if (!isAcceptableKdf(file.kdf) || typeof file.wrap !== 'object' || file.wrap === null || file.wrap.name !== 'AES-GCM') throw new Error('unsupported key file');
-  let keyOk = false;
-  try {
-    keyOk = isAcceptableEd25519PublicKey(fromB64u(file.publicKey)) && (await keyIdFromPublicKey(file.publicKey)) === file.keyId;
-  } catch {
-    /* not base64url: keyOk stays false */
-  }
-  if (!keyOk) throw new Error('unsupported key file');
-  const kek = await deriveKek(passphrase, file.kdf);
-  try {
-    const privateKey = await subtle().unwrapKey(
-      'pkcs8',
-      buf(fromB64u(file.wrappedKey)),
-      kek,
-      { name: 'AES-GCM', iv: buf(fromB64u(file.wrap.iv)) },
-      { name: 'Ed25519' },
-      false,
-      ['sign'],
-    );
-    // Check that the private key belongs to the public key in the file.
-    const probe = utf8('probe:' + file.keyId);
-    const ok = await verifyBytes(await importPublicKey(file.publicKey), await signBytes(privateKey, probe), probe);
-    if (!ok || (await keyIdFromPublicKey(file.publicKey)) !== file.keyId) throw new Error('key mismatch');
-    return { privateKey, kek };
-  } catch (e) {
-    if (e instanceof Error && e.message === 'key mismatch') throw new Error('key file is inconsistent');
-    throw new WrongPassphraseError();
   }
 }
 
