@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026, Lukáš Czerner <lukas@czerner.cz>
-// Deterministic Ed25519 checks before WebCrypto, and the limits of the key file KDF.
+// Deterministic Ed25519 checks before WebCrypto, and the limits of the master key file KDF.
 import {
-  deriveKek, generateSigningKey, importPublicKey, isAcceptableEd25519PublicKey, isAcceptableKdf, isCanonicalEd25519Signature, keyIdFromPublicKey,
-  newKdfParams, PBKDF2_MAX_ITERATIONS, PBKDF2_MIN_ITERATIONS, signBytes, unwrapSigningKey, verifyBytes, wrapSigningKey, WrongPassphraseError, type KeyFile,
+  createMasterKeyFile, deriveKek, generateSigningKey, importPublicKey, isAcceptableEd25519PublicKey, isAcceptableKdf, isCanonicalEd25519Signature,
+  keyIdFromPublicKey, newKdfParams, PBKDF2_MAX_ITERATIONS, PBKDF2_MIN_ITERATIONS, signBytes, unlockMaster, verifyBytes, WrongPassphraseError,
+  type MasterKeyFile,
 } from '../../src/crypto';
 import { createHash, randomBytes } from 'node:crypto';
 import { canonicalize } from '../../src/canonical';
@@ -279,25 +280,23 @@ describe('Ed25519 signature checks', () => {
   });
 });
 
-describe('key file KDF limits', () => {
-  let file: KeyFile;
+describe('master key file KDF limits', () => {
+  let file: MasterKeyFile;
   beforeAll(async () => {
-    file = await wrapSigningKey(await generateSigningKey(), 'heslo', 'n', new Date('2026-01-01T00:00:00Z'), 'test-key', PBKDF2_MIN_ITERATIONS);
+    file = await createMasterKeyFile('heslo', 'n', new Date('2026-01-01T00:00:00Z'), PBKDF2_MIN_ITERATIONS);
   });
 
-  it('wrapSigningKey refuses a display name that the enrollment refuses', async () => {
-    const k = await generateSigningKey();
+  it('createMasterKeyFile refuses a display name that the enrollment refuses', async () => {
     for (const name of ['', '   ', '\u200b\u2800\u3164', 'A\u202eB', 'A\nB', 'x'.repeat(201)])
-      await expect(wrapSigningKey(k, 'p', name, new Date(), 'test-key', PBKDF2_MIN_ITERATIONS)).rejects.toThrow('invalid display name');
+      await expect(createMasterKeyFile('p', name, new Date(), PBKDF2_MIN_ITERATIONS)).rejects.toThrow('invalid display name');
   });
 
-  it('wrapSigningKey refuses an iteration count out of range', async () => {
-    const k = await generateSigningKey();
+  it('createMasterKeyFile refuses an iteration count out of range', async () => {
     for (const it of [0, 1000, PBKDF2_MIN_ITERATIONS - 1, PBKDF2_MAX_ITERATIONS + 1, 1e12, 100_000.5, NaN, Infinity])
-      await expect(wrapSigningKey(k, 'p', 'n', new Date(), 'test-key', it)).rejects.toBeInstanceOf(RangeError);
+      await expect(createMasterKeyFile('p', 'n', new Date(), it)).rejects.toBeInstanceOf(RangeError);
   });
 
-  it('unwrapSigningKey refuses bad KDF parameters at once, without the slow derivation', async () => {
+  it('unlockMaster refuses bad KDF parameters at once, without the slow derivation', async () => {
     const salt8 = b64u(new Uint8Array(8));
     const salt300 = b64u(new Uint8Array(300));
     const bad: unknown[] = [
@@ -319,31 +318,20 @@ describe('key file KDF limits', () => {
       'PBKDF2',
     ];
     const t0 = Date.now();
-    for (const kdf of bad) await expect(unwrapSigningKey({ ...file, kdf } as KeyFile, 'heslo', 'test-key')).rejects.toThrow('unsupported key file');
-    await expect(unwrapSigningKey({ ...file, wrap: { ...file.wrap, name: 'AES-CBC' } } as never, 'heslo', 'test-key')).rejects.toThrow('unsupported key file');
-    await expect(unwrapSigningKey(null as never, 'heslo', 'test-key')).rejects.toThrow('unsupported key file');
-    // A bad public key or a wrong keyId: refused before the key derivation.
-    const other = await generateSigningKey();
-    const smallOrder = b64u(leBytes(1n));
-    for (const f of [
-      { ...file, publicKey: smallOrder, keyId: await keyIdFromPublicKey(smallOrder) },
-      { ...file, publicKey: 'not base64!' },
-      { ...file, publicKey: 5 },
-      { ...file, keyId: other.keyId },
-      { ...file, publicKey: other.publicKey },
-    ])
-      await expect(unwrapSigningKey(f as KeyFile, 'heslo', 'test-key')).rejects.toThrow('unsupported key file');
+    for (const kdf of bad) await expect(unlockMaster({ ...file, kdf } as MasterKeyFile, 'heslo')).rejects.toThrow('unsupported key file');
+    await expect(unlockMaster({ ...file, wrap: { ...file.wrap, name: 'AES-CBC' } } as never, 'heslo')).rejects.toThrow('unsupported key file');
+    await expect(unlockMaster(null as never, 'heslo')).rejects.toThrow('unsupported key file');
     expect(Date.now() - t0).toBeLessThan(5000);
   });
 
-  it('accepts the limits and unwraps a key file at the minimum count', async () => {
+  it('accepts the limits and unlocks a master key file at the minimum count', async () => {
     expect(isAcceptableKdf(file.kdf)).toBe(true);
     expect(isAcceptableKdf({ ...file.kdf, iterations: PBKDF2_MAX_ITERATIONS })).toBe(true);
     expect(isAcceptableKdf({ ...file.kdf, salt: b64u(new Uint8Array(256)) })).toBe(true);
     expect(isAcceptableKdf(newKdfParams())).toBe(true);
-    const { privateKey } = await unwrapSigningKey(file, 'heslo', 'test-key');
-    expect(privateKey.extractable).toBe(false);
-    await expect(unwrapSigningKey(file, 'spatne', 'test-key')).rejects.toBeInstanceOf(WrongPassphraseError);
+    const m = await unlockMaster(file, 'heslo');
+    expect(m.key.extractable).toBe(false);
+    await expect(unlockMaster(file, 'spatne')).rejects.toBeInstanceOf(WrongPassphraseError);
   });
 
   it('deriveKek refuses bad KDF parameters', async () => {
