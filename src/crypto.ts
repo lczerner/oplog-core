@@ -399,6 +399,228 @@ export async function unwrapSigningKey(file: KeyFile, passphrase: string, format
   }
 }
 
+// ---- Master key file: 1 file for all apps, 1 derived key for each app ---------
+//
+// The file holds 32 random bytes (the master secret), encrypted with AES-256-GCM under the
+// passphrase key (deriveKek). Each app derives its own Ed25519 key and its own cache key from the
+// master secret with HKDF-SHA256. The `info` of HKDF contains the appId, so 2 apps get 2 different
+// keys, and a signature of 1 app is not a valid signature in another app.
+//
+// WARNING: the constants below and the appId of an app must never change. A change gives new keys
+// to all users of all apps. test/unit/master-key.test.ts has a known-answer test for them.
+
+export const MASTER_KEY_FORMAT = 'oplog-master-key' as const;
+const MASTER_BYTES = 32;
+const IV_BYTES = 12;
+const GCM_TAG_BYTES = 16;
+const HKDF_SALT = utf8('oplog-core master v1');
+const APP_KEY_INFO = 'oplog-core key v1\0';
+const CACHE_KEY_INFO = 'oplog-core cache v1\0';
+/** The DER prefix of an Ed25519 private key in PKCS#8 (RFC 8410). The 32-byte seed follows it. */
+const PKCS8_ED25519_PREFIX = Uint8Array.of(0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20);
+
+/** Master key file format v1 (saved by the user in a personal location, never in the shared folder). */
+export interface MasterKeyFile {
+  format: typeof MASTER_KEY_FORMAT;
+  v: 1;
+  displayName: string;
+  createdAt: string;
+  kdf: KdfParams;
+  wrap: { name: 'AES-GCM'; iv: string };
+  wrappedMaster: string; // AES-GCM of the 32-byte master secret, with the tag: 48 bytes, base64url
+}
+
+/** An unlocked master key. `key` is a non-extractable HKDF key: the master secret is not in JS memory. */
+export interface MasterKey {
+  readonly displayName: string;
+  readonly key: CryptoKey;
+}
+
+/** The key of 1 app, derived from the master key. `privateKey` is non-extractable. */
+export interface AppKey {
+  keyId: string;
+  publicKey: string; // raw, base64url
+  privateKey: CryptoKey;
+}
+
+const APP_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+
+/** True if `appId` is 1 to 64 characters of a-z, 0-9 and "-", and does not start or end with "-". */
+export const isValidAppId = (appId: unknown): appId is string => typeof appId === 'string' && APP_ID_RE.test(appId);
+
+const b64uLength = (s: unknown): number => {
+  if (typeof s !== 'string') return -1;
+  try {
+    return fromB64u(s).length;
+  } catch {
+    return -1;
+  }
+};
+
+const hasOnlyKeys = (o: object, keys: readonly string[]): boolean => Object.keys(o).every((k) => keys.includes(k));
+
+/**
+ * True if `x` has the structure of a master key file. It does not run the slow key derivation.
+ * `kdf` and `wrap` must not have other fields: AES-GCM authenticates them, so an extra field would
+ * fail only after the slow key derivation, as a wrong passphrase.
+ */
+export function isMasterKeyFile(x: unknown): x is MasterKeyFile {
+  if (typeof x !== 'object' || x === null) return false;
+  const f = x as Record<string, unknown>;
+  if (f.format !== MASTER_KEY_FORMAT || f.v !== 1) return false;
+  if (!isValidDisplayName(f.displayName) || typeof f.createdAt !== 'string') return false;
+  if (!isAcceptableKdf(f.kdf) || !hasOnlyKeys(f.kdf, ['name', 'hash', 'iterations', 'salt'])) return false;
+  const w = f.wrap as Record<string, unknown> | null;
+  if (typeof w !== 'object' || w === null || !hasOnlyKeys(w, ['name', 'iv']) || w.name !== 'AES-GCM' || b64uLength(w.iv) !== IV_BYTES) return false;
+  return b64uLength(f.wrappedMaster) === MASTER_BYTES + GCM_TAG_BYTES;
+}
+
+/**
+ * The additional data of the AES-GCM encryption: the JCS of the file without `wrappedMaster`. A
+ * change of the name, the time, the KDF parameters or the IV makes the decryption fail.
+ */
+const masterAad = (f: Omit<MasterKeyFile, 'wrappedMaster'>): ArrayBuffer =>
+  buf(utf8(canonicalize({ format: f.format, v: f.v, displayName: f.displayName, createdAt: f.createdAt, kdf: f.kdf, wrap: f.wrap })));
+
+/** Throws RangeError for an iteration count out of range. */
+function checkIterations(iterations: number): void {
+  if (!Number.isSafeInteger(iterations) || iterations < PBKDF2_MIN_ITERATIONS || iterations > PBKDF2_MAX_ITERATIONS)
+    throw new RangeError(`PBKDF2 iterations must be ${PBKDF2_MIN_ITERATIONS} to ${PBKDF2_MAX_ITERATIONS}`);
+}
+
+/** Encrypts the master secret into a new file (a new salt and IV). Fills `master` with zeros. */
+async function sealMaster(master: Uint8Array<ArrayBuffer>, passphrase: string, displayName: string, createdAt: string, iterations: number): Promise<MasterKeyFile> {
+  try {
+    checkIterations(iterations);
+    if (!isValidDisplayName(displayName)) throw new RangeError('invalid display name');
+    const kdf = newKdfParams(iterations);
+    const head = { format: MASTER_KEY_FORMAT, v: 1 as const, displayName, createdAt, kdf, wrap: { name: 'AES-GCM' as const, iv: b64u(randomBytes(IV_BYTES)) } };
+    const kek = await deriveKek(passphrase, kdf);
+    // WebCrypto refuses an extractable HKDF key, so wrapKey is not possible: encrypt the raw bytes.
+    // Do not use buf() for the secret: it makes a copy that the code cannot fill with zeros.
+    const ct = await subtle().encrypt({ name: 'AES-GCM', iv: buf(fromB64u(head.wrap.iv)), additionalData: masterAad(head) }, kek, master);
+    return { ...head, wrappedMaster: b64u(new Uint8Array(ct)) };
+  } finally {
+    master.fill(0);
+  }
+}
+
+/** The KEK of the file, or Error('unsupported key file') before the slow key derivation. */
+async function kekOf(file: MasterKeyFile, passphrase: string): Promise<CryptoKey> {
+  if (!isMasterKeyFile(file)) throw new Error('unsupported key file');
+  return deriveKek(passphrase, file.kdf);
+}
+
+/**
+ * A failed AES-GCM decryption (wrong passphrase or changed file: OperationError, or DataError for
+ * bad key data) gives WrongPassphraseError. Other errors stay, for example InvalidAccessError (a bug).
+ */
+const decryptError = (e: unknown): never => {
+  if (e instanceof DOMException && (e.name === 'OperationError' || e.name === 'DataError')) throw new WrongPassphraseError();
+  throw e;
+};
+
+/**
+ * Creates a master key file with a new random master secret. Throws RangeError for an iteration
+ * count out of range or an invalid display name. The caller must check the passphrase rules.
+ */
+export async function createMasterKeyFile(passphrase: string, displayName: string, now: Date, iterations = PBKDF2_ITERATIONS): Promise<MasterKeyFile> {
+  return sealMaster(randomBytes(MASTER_BYTES) as Uint8Array<ArrayBuffer>, passphrase, displayName, now.toISOString(), iterations);
+}
+
+/**
+ * Unlocks a master key file. The master secret goes directly into a non-extractable HKDF key.
+ * Throws Error('unsupported key file') before the slow key derivation if the structure is not
+ * correct (isMasterKeyFile). Throws WrongPassphraseError for a wrong passphrase or a changed file
+ * (also a changed name: AES-GCM authenticates all fields). Other errors (for example of the
+ * environment) go to the caller.
+ */
+export async function unlockMaster(file: MasterKeyFile, passphrase: string): Promise<MasterKey> {
+  const kek = await kekOf(file, passphrase);
+  try {
+    const key = await subtle().unwrapKey(
+      'raw',
+      buf(fromB64u(file.wrappedMaster)),
+      kek,
+      { name: 'AES-GCM', iv: buf(fromB64u(file.wrap.iv)), additionalData: masterAad(file) },
+      { name: 'HKDF' },
+      false,
+      ['deriveBits', 'deriveKey'],
+    );
+    return { displayName: file.displayName, key };
+  } catch (e) {
+    return decryptError(e);
+  }
+}
+
+/**
+ * Gives a new file with the same master secret under a new passphrase (a new salt and IV). The keys
+ * of all apps stay the same. The old file stays valid with the old passphrase: the user must delete
+ * all copies of it. The raw master secret is in JS memory for a short time, then filled with zeros.
+ * Errors: as unlockMaster, and RangeError as createMasterKeyFile.
+ */
+export async function changeMasterPassphrase(file: MasterKeyFile, oldPassphrase: string, newPassphrase: string, iterations = PBKDF2_ITERATIONS): Promise<MasterKeyFile> {
+  checkIterations(iterations); // before the slow key derivation
+  const kek = await kekOf(file, oldPassphrase);
+  let master: Uint8Array<ArrayBuffer>;
+  try {
+    master = new Uint8Array(
+      await subtle().decrypt({ name: 'AES-GCM', iv: buf(fromB64u(file.wrap.iv)), additionalData: masterAad(file) }, kek, buf(fromB64u(file.wrappedMaster))),
+    );
+  } catch (e) {
+    return decryptError(e);
+  }
+  return sealMaster(master, newPassphrase, file.displayName, file.createdAt, iterations);
+}
+
+const hkdfParams = (info: string, appId: string): HkdfParams => {
+  if (!isValidAppId(appId)) throw new RangeError('invalid appId');
+  return { name: 'HKDF', hash: 'SHA-256', salt: buf(HKDF_SALT), info: buf(utf8(info + appId)) };
+};
+
+/**
+ * Derives the Ed25519 key of the app `appId`. The same master key and appId always give the same
+ * key. Throws RangeError for an invalid appId.
+ *
+ * WebCrypto cannot give the public key of a non-extractable private key. The seed is thus imported
+ * 1 time as extractable to read the public key, then again as non-extractable. The seed and the
+ * PKCS#8 bytes are then filled with zeros. The JWK text of the temporary key stays in memory until
+ * the garbage collector removes it: JS cannot clear a string.
+ */
+export async function deriveAppKey(master: MasterKey, appId: string): Promise<AppKey> {
+  const params = hkdfParams(APP_KEY_INFO, appId);
+  const seed = new Uint8Array(await subtle().deriveBits(params, master.key, MASTER_BYTES * 8));
+  const pkcs8 = new Uint8Array(PKCS8_ED25519_PREFIX.length + MASTER_BYTES);
+  let x: unknown;
+  let privateKey: CryptoKey;
+  try {
+    pkcs8.set(PKCS8_ED25519_PREFIX);
+    pkcs8.set(seed, PKCS8_ED25519_PREFIX.length);
+    const tmp = await subtle().importKey('pkcs8', pkcs8, { name: 'Ed25519' }, true, ['sign']);
+    x = (await subtle().exportKey('jwk', tmp)).x;
+    privateKey = await subtle().importKey('pkcs8', pkcs8, { name: 'Ed25519' }, false, ['sign']);
+  } finally {
+    seed.fill(0);
+    pkcs8.fill(0);
+  }
+  const raw = typeof x === 'string' ? fromB64u(x) : new Uint8Array();
+  if (!isAcceptableEd25519PublicKey(raw)) throw new Error('derived key is not acceptable');
+  const publicKey = b64u(raw);
+  const keyId = await keyIdFromPublicKey(publicKey);
+  // Check that the private key belongs to the public key.
+  const probe = utf8('probe:' + keyId);
+  if (!(await verifyBytes(await importPublicKey(publicKey), await signBytes(privateKey, probe), probe))) throw new Error('derived key is inconsistent');
+  return { keyId, publicKey, privateKey };
+}
+
+/**
+ * Derives the cache key of the app `appId`: a non-extractable AES-256-GCM key that can only wrap
+ * and unwrap other keys (wrapAesKey, unwrapAesKey). Throws RangeError for an invalid appId.
+ */
+export async function deriveCacheKek(master: MasterKey, appId: string): Promise<CryptoKey> {
+  return subtle().deriveKey(hkdfParams(CACHE_KEY_INFO, appId), master.key, { name: 'AES-GCM', length: 256 }, false, ['wrapKey', 'unwrapKey']);
+}
+
 // ---- AES-GCM for the local cache ---------------------------------------------
 
 export async function generateAesKey(extractable = true): Promise<CryptoKey> {
