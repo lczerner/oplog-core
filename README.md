@@ -102,6 +102,7 @@ A new user makes an enrollment request (`createEnrollment`) and writes it to `en
 | [docs/engine.md](docs/engine.md) | Engine, trust root, scans, clock, checkpoints |
 | [docs/keys.md](docs/keys.md) | Ed25519 checks, master key file, display names, enrollment |
 | [docs/storage.md](docs/storage.md) | The `Storage` interface and its adapters |
+| [docs/diag.md](docs/diag.md) | Error reports of the clients in `diag/` |
 
 ### Modules
 
@@ -117,6 +118,7 @@ A new user makes an enrollment request (`createEnrollment`) and writes it to `en
 | `revert` | Revert planning for the UI |
 | `engine` | Scan, replay, write, checkpoints, cache |
 | `enrollment` | Access requests of new users |
+| `diag` | Error reports: entries, local outbox, signed report files, reader |
 | `storage` | Adapters: browser (File System Access), memory, Node fs |
 | `types`, `paths`, `ids`, `encoding` | Shared types, file paths, IDs, UTF-8, hex, base64url and base32 |
 
