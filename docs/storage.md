@@ -26,6 +26,23 @@ A failed write can leave an empty or partial file. The adapters do not delete it
 - For a file at a fixed path (trust root, enrollment request, blob `files/<sha256>`), nothing skips the file. A retry then gives `FileExistsError`, but the content can be incomplete. **The caller must read the file and check its content.**
 - The Node adapter is not atomic for a reader: a reader can see a partial file while the write continues. The engine reads a file with a parse error again in a quick scan.
 
+If a step of the write fails, `FsaStorage` and `NodeFsStorage` throw `WriteError`. An app can log its fields to find the cause:
+
+| Field | Value |
+|---|---|
+| `name` | `'WriteError'` |
+| `path` | The path of the file |
+| `step` | `'create'`, `'open-writable'` (browser only), `'write'` or `'close'` |
+| `cause` | The original error |
+| `message` | `<step> failed for <path>: <cause.name>: <cause.message>` |
+
+- `create`: the adapter could not create the empty file.
+- `open-writable`: the empty file exists, but the browser could not open its swap file (`createWritable()`).
+- `write`: the adapter could not write the data. An empty or partial file stays.
+- `close`: the adapter could not close the file. In the browser, `close()` moves the `.crswap` swap file over the target. A sync client or an antivirus that holds the file can cause this failure. In Node, the content can be complete.
+
+A file that exists gives `FileExistsError`, not `WriteError`. If the adapter cannot create the parent folder, it throws a different error, not `WriteError`.
+
 ## Reads
 
 - `read()` and `readBytes()` accept `{ maxBytes }`. The value must be a non-negative safe integer, or the adapter throws `RangeError`.

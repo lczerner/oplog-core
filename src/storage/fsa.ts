@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026, Lukáš Czerner <lukas@czerner.cz>
 // File System Access adapter (browser). Works on the locally synced OneDrive folder.
-import { checkMaxBytes, checkPath, FileExistsError, FileTooLargeError, type DirEntry, type ReadOptions, type Storage } from './types';
+import { checkMaxBytes, checkPath, FileExistsError, FileTooLargeError, WriteError, type DirEntry, type ReadOptions, type Storage, type WriteStep } from './types';
 
 type Dir = FileSystemDirectoryHandle;
 
@@ -109,6 +109,7 @@ export class FsaStorage implements Storage {
         return this.writeUnlocked(path, data);
       });
     } catch (e) {
+      // If the write ran, pass its error (for example WriteError or FileExistsError) through unchanged.
       // The lock API itself failed (for example SecurityError on an opaque origin): write without the lock.
       if (ran) throw e;
       return this.writeUnlocked(path, data);
@@ -133,16 +134,24 @@ export class FsaStorage implements Storage {
     // computer, a second browser profile and a write without the Web Lock. The delete then
     // removes that op. For op and checkpoint files, the engine skips an empty or partial file.
     // For a file at a fixed path, the caller must read the file and check its content.
-    const fh = await d.getFileHandle(name, { create: true });
+    let fh: FileSystemFileHandle;
+    try {
+      fh = await d.getFileHandle(name, { create: true });
+    } catch (e) {
+      throw new WriteError(path, 'create', e);
+    }
     let w: FileSystemWritableFileStream | undefined;
+    let step: WriteStep = 'open-writable';
     try {
       w = await fh.createWritable({ keepExistingData: false });
+      step = 'write';
       await w.write(data.slice().buffer as ArrayBuffer);
+      step = 'close';
       await w.close();
     } catch (e) {
       // abort() discards the data of the writable. Ignore its errors: the original error is more important.
       if (w) await w.abort().catch(() => {});
-      throw e;
+      throw new WriteError(path, step, e);
     }
   }
 }

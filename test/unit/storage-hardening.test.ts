@@ -7,17 +7,17 @@ import { join } from 'node:path';
 import { FsaStorage } from '../../src/storage/fsa';
 import { MemoryStorage } from '../../src/storage/memory';
 import { NodeFsStorage } from '../../src/storage/node-fs';
-import { checkMaxBytes, FileExistsError, FileTooLargeError, type Storage } from '../../src/storage/types';
+import { checkMaxBytes, FileExistsError, FileTooLargeError, WriteError, type Storage, type WriteStep } from '../../src/storage/types';
 
-// A spy on the module function readFile, so that a test can see a full read through it.
+// Spies on the module functions readFile and open: a test can see a full read, or make an open fail.
 vi.mock('node:fs/promises', async (importOriginal) => {
   const m = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...m, readFile: vi.fn(m.readFile) };
+  return { ...m, readFile: vi.fn(m.readFile), open: vi.fn(m.open) };
 });
 
 // --- A small fake of the File System Access API: only the methods that FsaStorage uses. ---
 
-type Step = 'createWritable' | 'write' | 'close';
+type Step = 'create' | 'createWritable' | 'write' | 'close';
 
 const notFound = () => Object.assign(new Error('not found'), { name: 'NotFoundError' });
 
@@ -71,7 +71,7 @@ class FakeDir {
   readonly dirs = new Map<string, FakeDir>();
   readonly files = new Map<string, FakeFileHandle>();
   /** The fake calls it at each step of a write. A test throws in it to make the step fail. */
-  hook?: (step: Step, fh: FakeFileHandle) => void;
+  hook?: (step: Step, fh: FakeFileHandle | undefined) => void;
   failRead = false;
   failAbort = false;
   /** The number of writables that the adapter aborted. */
@@ -98,6 +98,7 @@ class FakeDir {
     let f = this.files.get(name);
     if (!f) {
       if (!opts?.create) throw notFound();
+      this.cfg.hook?.('create', undefined);
       f = new FakeFileHandle(this.cfg, name);
       this.files.set(name, f);
     }
@@ -120,6 +121,22 @@ class FakeDir {
     for (const p of parts.slice(0, -1)) d = d?.dirs.get(p);
     return d?.files.get(parts[parts.length - 1]);
   }
+}
+
+/** Expects that the write fails with WriteError with these fields. Returns the error. */
+async function expectWriteError(p: Promise<void>, path: string, step: WriteStep, cause: unknown): Promise<WriteError> {
+  const e = await p.then(
+    () => undefined,
+    (err: unknown) => err,
+  );
+  expect(e).toBeInstanceOf(WriteError);
+  const we = e as WriteError;
+  expect(we.name).toBe('WriteError');
+  expect(we.path).toBe(path);
+  expect(we.step).toBe(step);
+  expect(we.cause).toBe(cause);
+  expect(we.message).toBe(`${step} failed for ${path}: ${(cause as Error).name}: ${(cause as Error).message}`);
+  return we;
 }
 
 const fsa = () => {
@@ -315,15 +332,19 @@ describe('FSA storage: a failed write', () => {
     expect(root.aborts).toBe(0);
   });
 
-  for (const step of ['createWritable', 'write', 'close'] as const) {
-    it(`keeps the empty file, aborts and throws the original error if ${step} fails`, async () => {
+  for (const [step, expected] of [
+    ['createWritable', 'open-writable'],
+    ['write', 'write'],
+    ['close', 'close'],
+  ] as const) {
+    it(`keeps the empty file, aborts and throws WriteError (${expected}) if ${step} fails`, async () => {
       const { root, s } = fsa();
       const remove = vi.spyOn(FakeDir.prototype, 'removeEntry');
       const boom = new Error(`${step} failed`);
       root.hook = (st) => {
         if (st === step) throw boom;
       };
-      await expect(s.writeNew('ops/k/1.json', '{"a":1}')).rejects.toBe(boom);
+      await expectWriteError(s.writeNew('ops/k/1.json', '{"a":1}'), 'ops/k/1.json', expected, boom);
       // The adapter does not delete by path: the empty file stays.
       expect(remove).not.toHaveBeenCalled();
       expect(root.at('ops/k/1.json')!.data).toHaveLength(0);
@@ -336,14 +357,29 @@ describe('FSA storage: a failed write', () => {
     });
   }
 
-  it('throws the original error if the abort fails', async () => {
+  it('throws WriteError (create) and leaves no file if the creation of the file fails', async () => {
+    const { root, s } = fsa();
+    const boom = Object.assign(new Error('access denied'), { name: 'NotAllowedError' });
+    root.hook = (st) => {
+      if (st === 'create') throw boom;
+    };
+    const e = await expectWriteError(s.writeNewBytes('ops/k/1.json', new Uint8Array([1])), 'ops/k/1.json', 'create', boom);
+    expect(e.message).toBe('create failed for ops/k/1.json: NotAllowedError: access denied');
+    expect(root.at('ops/k/1.json')).toBeUndefined();
+    expect(root.aborts).toBe(0);
+    root.hook = undefined;
+    await s.writeNew('ops/k/1.json', 'x');
+    expect(await s.read('ops/k/1.json')).toBe('x');
+  });
+
+  it('gives WriteError the cause of the original error if the abort fails', async () => {
     const { root, s } = fsa();
     const boom = new Error('write failed');
     root.hook = (st) => {
       if (st === 'write') throw boom;
     };
     root.failAbort = true;
-    await expect(s.writeNew('ops/k/1.json', 'x')).rejects.toBe(boom);
+    await expectWriteError(s.writeNew('ops/k/1.json', 'x'), 'ops/k/1.json', 'write', boom);
     expect(root.aborts).toBe(1);
     expect(root.at('ops/k/1.json')!.data).toHaveLength(0);
   });
@@ -354,17 +390,85 @@ describe('FSA storage: a failed write', () => {
     const other = new TextEncoder().encode('{"other":1}');
     root.hook = (st, fh) => {
       if (st === 'close') {
-        fh.data = other;
+        fh!.data = other;
         throw boom;
       }
     };
-    await expect(s.writeNew('ops/k/1.json', '{"a":1}')).rejects.toBe(boom);
+    await expectWriteError(s.writeNew('ops/k/1.json', '{"a":1}'), 'ops/k/1.json', 'close', boom);
     expect(await s.read('ops/k/1.json')).toBe('{"other":1}');
+  });
+
+  /**
+   * Runs fn with a fake navigator.locks. The test does not use the navigator of Node,
+   * because some versions of Node 22 do not have navigator.locks.
+   */
+  async function withLocks(request: (name: string, cb: () => Promise<void>) => Promise<void>, fn: () => Promise<void>) {
+    const nav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks: { request } } });
+    try {
+      await fn();
+    } finally {
+      if (nav) Object.defineProperty(globalThis, 'navigator', nav);
+      else delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  }
+
+  it('passes WriteError through the Web Lock unchanged', async () => {
+    const { root, s } = fsa();
+    const request = vi.fn((_name: string, cb: () => Promise<void>) => cb());
+    const boom = new Error('close failed');
+    root.hook = (st) => {
+      if (st === 'close') throw boom;
+    };
+    await withLocks(request, () => expectWriteError(s.writeNew('ops/k/1.json', 'x'), 'ops/k/1.json', 'close', boom).then(() => {}));
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0]).toBe('oplog-core:ops/k/1.json');
+    // Only 1 attempt: the adapter does not write again without the lock.
+    expect(root.aborts).toBe(1);
+  });
+
+  it('throws WriteError also from the write without the lock if the lock API fails', async () => {
+    const { root, s } = fsa();
+    const request = vi.fn(async () => {
+      throw Object.assign(new Error('opaque origin'), { name: 'SecurityError' });
+    });
+    const boom = new Error('write failed');
+    root.hook = (st) => {
+      if (st === 'write') throw boom;
+    };
+    await withLocks(request, () => expectWriteError(s.writeNew('ops/k/1.json', 'x'), 'ops/k/1.json', 'write', boom).then(() => {}));
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(root.aborts).toBe(1);
+  });
+});
+
+describe('WriteError', () => {
+  it('has the name, the fields and the message', () => {
+    const cause = new TypeError('bad');
+    const e = new WriteError('a/b.json', 'open-writable', cause);
+    expect(e).toBeInstanceOf(Error);
+    expect(e.name).toBe('WriteError');
+    expect(e.path).toBe('a/b.json');
+    expect(e.step).toBe('open-writable');
+    expect(e.cause).toBe(cause);
+    expect(e.message).toBe('open-writable failed for a/b.json: TypeError: bad');
+  });
+
+  it('accepts a cause that is not an error', () => {
+    expect(new WriteError('f', 'write', 'text').message).toBe('write failed for f: text');
+    expect(new WriteError('f', 'write', undefined).message).toBe('write failed for f: undefined');
+    expect(new WriteError('f', 'write', Object.create(null)).message).toBe('write failed for f: unknown error');
+    const hostile = {
+      toString() {
+        throw new Error('no');
+      },
+    };
+    expect(new WriteError('f', 'close', hostile).message).toBe('close failed for f: unknown error');
   });
 });
 
 describe('Node fs storage: a failed write', () => {
-  it('keeps the partial file and throws the original error', () =>
+  it('keeps the partial file and throws WriteError (write)', () =>
     withTmp(async (dir) => {
       const s = new NodeFsStorage(dir);
       const proto = await fileHandleProto(dir);
@@ -373,7 +477,7 @@ describe('Node fs storage: a failed write', () => {
         await this.write(Buffer.from('{"a"')); // a partial file
         throw boom;
       });
-      await expect(s.writeNew('ops/k/1.json', '{"a":1}')).rejects.toBe(boom);
+      await expectWriteError(s.writeNew('ops/k/1.json', '{"a":1}'), 'ops/k/1.json', 'write', boom);
       // The adapter does not delete by path: the partial file stays.
       expect(await readdir(join(dir, 'ops/k'))).toEqual(['1.json']);
       expect(await s.read('ops/k/1.json')).toBe('{"a"');
@@ -396,8 +500,21 @@ describe('Node fs storage: a failed write', () => {
           throw boom;
         };
       });
-      await expect(s.writeNew('ops/k/1.json', '{"a":1}')).rejects.toBe(boom);
+      await expectWriteError(s.writeNew('ops/k/1.json', '{"a":1}'), 'ops/k/1.json', 'close', boom);
       expect(await s.read('ops/k/1.json')).toBe('{"a":1}');
       await expect(s.writeNew('ops/k/1.json', 'x')).rejects.toBeInstanceOf(FileExistsError);
+    }));
+
+  it('throws WriteError (create) if the open fails, and FileExistsError if the file exists', () =>
+    withTmp(async (dir) => {
+      const s = new NodeFsStorage(dir);
+      const boom = Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      vi.mocked(open).mockRejectedValueOnce(boom);
+      await expectWriteError(s.writeNew('ops/k/1.json', 'x'), 'ops/k/1.json', 'create', boom);
+      expect(await readdir(join(dir, 'ops/k'))).toEqual([]);
+      await s.writeNew('ops/k/1.json', 'x');
+      const e = await s.writeNew('ops/k/1.json', 'y').catch((err: unknown) => err);
+      expect(e).toBeInstanceOf(FileExistsError);
+      expect(e).not.toBeInstanceOf(WriteError);
     }));
 });

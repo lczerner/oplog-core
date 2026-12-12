@@ -14,6 +14,45 @@ export class FileExistsError extends Error {
   }
 }
 
+/**
+ * The step of `writeNew()` or `writeNewBytes()` that failed:
+ * - `create`: the adapter could not create the empty file.
+ * - `open-writable`: the empty file exists, but the adapter could not open it for the write (browser only).
+ * - `write`: the adapter could not write the data.
+ * - `close`: the adapter could not close the file. In the browser, close() moves the swap
+ *   file over the target. In Node, the content can be complete.
+ */
+export type WriteStep = 'create' | 'open-writable' | 'write' | 'close';
+
+/** Gives "<name>: <message>" of an error, or the text of a different value. Never throws. */
+function describeCause(cause: unknown): string {
+  try {
+    if (typeof cause === 'object' && cause !== null) {
+      const { name, message } = cause as { name?: unknown; message?: unknown };
+      if (typeof name === 'string' && typeof message === 'string') return `${name}: ${message}`;
+    }
+    return String(cause);
+  } catch {
+    return 'unknown error';
+  }
+}
+
+/**
+ * A step of a write failed. `cause` is the original error. An empty or partial file can stay
+ * at `path` (see `Storage.writeNew()`). The adapters FsaStorage and NodeFsStorage throw it.
+ * A file that exists gives FileExistsError, not WriteError.
+ */
+export class WriteError extends Error {
+  override readonly name = 'WriteError';
+  constructor(
+    readonly path: string,
+    readonly step: WriteStep,
+    override readonly cause: unknown,
+  ) {
+    super(`${step} failed for ${path}: ${describeCause(cause)}`, { cause });
+  }
+}
+
 /** The file has more bytes than `ReadOptions.maxBytes`. The adapter did not read its content. */
 export class FileTooLargeError extends Error {
   constructor(
@@ -55,6 +94,7 @@ export interface Storage {
   /**
    * Creates a NEW file with this content, and the parent folders if necessary.
    * Throws FileExistsError if the file exists. Never overwrites.
+   * If a step of the write fails, FsaStorage and NodeFsStorage throw WriteError.
    * If the write fails, an empty or partial file can stay. The adapter does not delete it.
    * Thus FileExistsError does not mean that the content is complete. The caller of a fixed
    * path (for example the trust root or a blob) must read the file and check its content.
