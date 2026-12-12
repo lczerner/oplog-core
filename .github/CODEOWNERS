@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026, Lukáš Czerner <lukas@czerner.cz>
+#
+# GitHub asks the owner to review each pull request of other people. The
+# ruleset "master: owner merges" lets only the owner merge into master.
+# See AGENTS.md, "Git workflow".
+* @lczerner
