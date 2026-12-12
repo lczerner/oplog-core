@@ -3,7 +3,7 @@
 // Node fs adapter (tests, simulation, tools). Not part of the browser bundle.
 import { mkdir, open, readdir, unlink, type FileHandle } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { checkMaxBytes, checkPath, FileExistsError, FileTooLargeError, type DirEntry, type ReadOptions, type Storage } from './types';
+import { checkMaxBytes, checkPath, FileExistsError, FileTooLargeError, WriteError, type DirEntry, type ReadOptions, type Storage } from './types';
 
 /**
  * Reads the file to its end. Returns null if the path is not a regular file (for example a folder).
@@ -93,6 +93,7 @@ export class NodeFsStorage implements Storage {
    * Creates a new file with `wx`. The write is not atomic for a reader: a reader can see
    * a partial file while the write continues. The engine reads a file with a parse error
    * again in a quick scan.
+   * If a step fails, the adapter throws WriteError with the step `create-folder`, `create`, `write` or `close`.
    * If the write fails, an empty or partial file can stay. The adapter does not delete it.
    * Between the failure and a delete by path, a different writer can put its op at this path.
    * The delete then removes that op. For op and checkpoint files, the engine skips such a file.
@@ -101,20 +102,28 @@ export class NodeFsStorage implements Storage {
   async writeNewBytes(path: string, data: Uint8Array): Promise<void> {
     checkPath(path);
     const full = join(this.root, path);
-    await mkdir(dirname(full), { recursive: true });
+    try {
+      await mkdir(dirname(full), { recursive: true });
+    } catch (e) {
+      throw new WriteError(path, 'create-folder', e);
+    }
     let fh: FileHandle;
     try {
       fh = await open(full, 'wx'); // fails if the file exists
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw new FileExistsError(path);
-      throw e;
+      throw new WriteError(path, 'create', e);
     }
     try {
       await fh.writeFile(data);
     } catch (e) {
       await fh.close().catch(() => {});
-      throw e;
+      throw new WriteError(path, 'write', e);
     }
-    await fh.close();
+    try {
+      await fh.close();
+    } catch (e) {
+      throw new WriteError(path, 'close', e);
+    }
   }
 }
