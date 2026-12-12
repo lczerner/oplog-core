@@ -1,21 +1,31 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026, Lukáš Czerner <lukas@czerner.cz>
 // File System Access adapter (browser). Works on the locally synced OneDrive folder.
-import { checkMaxBytes, checkPath, FileExistsError, FileTooLargeError, type DirEntry, type ReadOptions, type Storage } from './types';
+import { checkMaxBytes, checkPath, FileExistsError, FileTooLargeError, WriteError, type DirEntry, type ReadOptions, type Storage, type WriteStep } from './types';
 
 type Dir = FileSystemDirectoryHandle;
 
 export class FsaStorage implements Storage {
   constructor(readonly root: Dir) {}
 
-  private async dir(path: string, create = false): Promise<Dir | null> {
+  /** Opens a folder. Returns null if the folder does not exist, if a part of the path is a file, or if the browser gives a different error. */
+  private async dir(path: string): Promise<Dir | null> {
     let d = this.root;
     for (const part of path.split('/').filter(Boolean)) {
       try {
-        d = await d.getDirectoryHandle(part, { create });
+        d = await d.getDirectoryHandle(part);
       } catch {
         return null;
       }
+    }
+    return d;
+  }
+
+  /** Opens a folder and creates the missing folders. Throws the original error. */
+  private async mkdirs(path: string): Promise<Dir> {
+    let d = this.root;
+    for (const part of path.split('/').filter(Boolean)) {
+      d = await d.getDirectoryHandle(part, { create: true });
     }
     return d;
   }
@@ -109,6 +119,7 @@ export class FsaStorage implements Storage {
         return this.writeUnlocked(path, data);
       });
     } catch (e) {
+      // If the write ran, pass its error (for example WriteError or FileExistsError) through unchanged.
       // The lock API itself failed (for example SecurityError on an opaque origin): write without the lock.
       if (ran) throw e;
       return this.writeUnlocked(path, data);
@@ -117,8 +128,12 @@ export class FsaStorage implements Storage {
 
   private async writeUnlocked(path: string, data: Uint8Array): Promise<void> {
     const i = path.lastIndexOf('/');
-    const d = await this.dir(path.slice(0, Math.max(i, 0)), true);
-    if (!d) throw new Error(`cannot create folder for ${path}`);
+    let d: Dir;
+    try {
+      d = await this.mkdirs(path.slice(0, Math.max(i, 0)));
+    } catch (e) {
+      throw new WriteError(path, 'create-folder', e);
+    }
     const name = path.slice(i + 1);
     try {
       await d.getFileHandle(name);
@@ -133,16 +148,24 @@ export class FsaStorage implements Storage {
     // computer, a second browser profile and a write without the Web Lock. The delete then
     // removes that op. For op and checkpoint files, the engine skips an empty or partial file.
     // For a file at a fixed path, the caller must read the file and check its content.
-    const fh = await d.getFileHandle(name, { create: true });
+    let fh: FileSystemFileHandle;
+    try {
+      fh = await d.getFileHandle(name, { create: true });
+    } catch (e) {
+      throw new WriteError(path, 'create', e);
+    }
     let w: FileSystemWritableFileStream | undefined;
+    let step: WriteStep = 'open-writable';
     try {
       w = await fh.createWritable({ keepExistingData: false });
+      step = 'write';
       await w.write(data.slice().buffer as ArrayBuffer);
+      step = 'close';
       await w.close();
     } catch (e) {
       // abort() discards the data of the writable. Ignore its errors: the original error is more important.
       if (w) await w.abort().catch(() => {});
-      throw e;
+      throw new WriteError(path, step, e);
     }
   }
 }
