@@ -34,7 +34,15 @@ If a step of the write fails, `FsaStorage` and `NodeFsStorage` throw `WriteError
 | `path` | The path of the file |
 | `step` | `'create-folder'`, `'create'`, `'open-writable'` (browser only), `'write'` or `'close'` |
 | `cause` | The original error |
-| `message` | `<step> failed for <path>: <cause.name>: <cause.message>` |
+| `message` | `<step> failed for <path>: <cause text>` |
+
+The cause text has these rules:
+
+- If the cause is an object or a function with a string `name` or a string `message` (for example an `Error` or a `DOMException`), the cause text is `<cause.name>: <cause.message>`. The cause text does not include a part that is empty or that is not a string.
+- Else the cause text is the text of the value (`String(cause)`).
+- If the cause text is empty, or if `WriteError` cannot get the text, the cause text is `unknown error`.
+
+The steps:
 
 - `create-folder`: the adapter could not create a parent folder. `path` is the path of the file, not of the folder. No file stays. Parent folders that the adapter created before the failure can stay.
 - `create`: the adapter could not create the empty file.

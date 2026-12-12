@@ -507,6 +507,29 @@ describe('WriteError', () => {
     };
     expect(new WriteError('f', 'close', hostile).message).toBe('close failed for f: unknown error');
   });
+
+  it('does not give an empty part if the name or the message of the cause is empty', () => {
+    expect(new WriteError('f', 'close', new Error()).message).toBe('close failed for f: Error');
+    expect(new WriteError('f', 'close', { name: '', message: 'disk full' }).message).toBe('close failed for f: disk full');
+    expect(new WriteError('f', 'close', { name: '', message: '' }).message).toBe('close failed for f: unknown error');
+    expect(new WriteError('f', 'close', new DOMException('', 'NotAllowedError')).message).toBe('close failed for f: NotAllowedError');
+    expect(new WriteError('f', 'close', '').message).toBe('close failed for f: unknown error');
+    expect(new WriteError('f', 'close', { toString: () => '' }).message).toBe('close failed for f: unknown error');
+  });
+
+  it('leaves out a part that is not a string', () => {
+    expect(new WriteError('f', 'write', { message: 'disk full' }).message).toBe('write failed for f: disk full');
+    expect(new WriteError('f', 'write', { name: 'QuotaExceededError', message: 42 }).message).toBe('write failed for f: QuotaExceededError');
+    const e = new Error('x');
+    Object.defineProperty(e, 'name', { value: 5 });
+    expect(new WriteError('f', 'write', e).message).toBe('write failed for f: x');
+    expect(new WriteError('f', 'write', { name: 5, message: 6 }).message).toBe('write failed for f: [object Object]');
+    // A function has a string name: the text is the name, not the source text of the function.
+    function thrownFn() {
+      return 1;
+    }
+    expect(new WriteError('f', 'write', thrownFn).message).toBe('write failed for f: thrownFn');
+  });
 });
 
 describe('Node fs storage: a failed write', () => {

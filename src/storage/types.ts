@@ -26,14 +26,24 @@ export class FileExistsError extends Error {
  */
 export type WriteStep = 'create-folder' | 'create' | 'open-writable' | 'write' | 'close';
 
-/** Gives "<name>: <message>" of an error, or the text of a different value. Never throws. */
+/**
+ * Gives the cause text of a WriteError. Never throws. The rules:
+ * - If the cause is an object or a function with a string `name` or a string `message` (for example an
+ *   Error or a DOMException), the text is "<name>: <message>". The text does not include
+ *   a part that is empty or that is not a string.
+ * - Else the text is the text of the value (String()).
+ * - If the text is empty, or if the function cannot get the text, the text is "unknown error".
+ */
 function describeCause(cause: unknown): string {
   try {
-    if (typeof cause === 'object' && cause !== null) {
-      const { name, message } = cause as { name?: unknown; message?: unknown };
-      if (typeof name === 'string' && typeof message === 'string') return `${name}: ${message}`;
+    let text: string;
+    const { name, message } = (typeof cause === 'object' && cause !== null) || typeof cause === 'function' ? (cause as { name?: unknown; message?: unknown }) : {};
+    if (typeof name === 'string' || typeof message === 'string') {
+      text = [name, message].filter((p): p is string => typeof p === 'string' && p !== '').join(': ');
+    } else {
+      text = String(cause);
     }
-    return String(cause);
+    return text || 'unknown error';
   } catch {
     return 'unknown error';
   }
