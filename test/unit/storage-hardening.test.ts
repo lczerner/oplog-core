@@ -17,7 +17,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 
 // --- A small fake of the File System Access API: only the methods that FsaStorage uses. ---
 
-type Step = 'create' | 'createWritable' | 'write' | 'close';
+type Step = 'mkdir' | 'create' | 'createWritable' | 'write' | 'close';
 
 const notFound = () => Object.assign(new Error('not found'), { name: 'NotFoundError' });
 
@@ -88,6 +88,7 @@ class FakeDir {
     let d = this.dirs.get(name);
     if (!d) {
       if (!opts?.create) throw notFound();
+      this.cfg.hook?.('mkdir', undefined);
       d = new FakeDir(this.cfg);
       this.dirs.set(name, d);
     }
@@ -372,6 +373,47 @@ describe('FSA storage: a failed write', () => {
     expect(await s.read('ops/k/1.json')).toBe('x');
   });
 
+  it('throws WriteError (create-folder) with the cause if the creation of a folder fails', async () => {
+    const { root, s } = fsa();
+    const boom = Object.assign(new Error('the name is not valid'), { name: 'TypeError' });
+    root.hook = (st) => {
+      if (st === 'mkdir') throw boom;
+    };
+    await expectWriteError(s.writeNew('ops/k/1.json', 'x'), 'ops/k/1.json', 'create-folder', boom);
+    expect(root.dirs.size).toBe(0);
+    // A read and a list of a folder that does not exist still give null, and do not create it.
+    expect(await s.list('ops/k')).toBeNull();
+    expect(await s.read('ops/k/1.json')).toBeNull();
+    expect(root.dirs.size).toBe(0);
+    root.hook = undefined;
+    await s.writeNew('ops/k/1.json', 'x');
+    expect(await s.read('ops/k/1.json')).toBe('x');
+  });
+
+  it('keeps the parent folders that it created before a folder failure', async () => {
+    const { root, s } = fsa();
+    const boom = new Error('second folder failed');
+    let n = 0;
+    root.hook = (st) => {
+      if (st === 'mkdir' && ++n === 2) throw boom;
+    };
+    await expectWriteError(s.writeNew('ops/k/1.json', 'x'), 'ops/k/1.json', 'create-folder', boom);
+    expect(root.dirs.get('ops')).toBeDefined();
+    expect(root.dirs.get('ops')!.dirs.size).toBe(0);
+    expect(root.dirs.get('ops')!.files.size).toBe(0);
+  });
+
+  it('passes WriteError (create-folder) through the Web Lock unchanged', async () => {
+    const { root, s } = fsa();
+    const request = vi.fn((_name: string, cb: () => Promise<void>) => cb());
+    const boom = new Error('folder failed');
+    root.hook = (st) => {
+      if (st === 'mkdir') throw boom;
+    };
+    await withLocks(request, () => expectWriteError(s.writeNew('ops/k/1.json', 'x'), 'ops/k/1.json', 'create-folder', boom).then(() => {}));
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
   it('gives WriteError the cause of the original error if the abort fails', async () => {
     const { root, s } = fsa();
     const boom = new Error('write failed');
@@ -503,6 +545,34 @@ describe('Node fs storage: a failed write', () => {
       await expectWriteError(s.writeNew('ops/k/1.json', '{"a":1}'), 'ops/k/1.json', 'close', boom);
       expect(await s.read('ops/k/1.json')).toBe('{"a":1}');
       await expect(s.writeNew('ops/k/1.json', 'x')).rejects.toBeInstanceOf(FileExistsError);
+    }));
+
+  it('throws WriteError (create-folder) if a parent folder is a file', () =>
+    withTmp(async (dir) => {
+      const s = new NodeFsStorage(dir);
+      await s.writeNew('ops', 'x');
+      const e = await s.writeNew('ops/k/1.json', 'y').catch((err: unknown) => err);
+      expect(e).toBeInstanceOf(WriteError);
+      expect(e).not.toBeInstanceOf(FileExistsError);
+      const we = e as WriteError;
+      expect(we.step).toBe('create-folder');
+      expect(we.path).toBe('ops/k/1.json');
+      expect(we.cause).toMatchObject({ code: expect.stringMatching(/^E/) });
+      expect(we.message).toMatch(/^create-folder failed for ops\/k\/1\.json: Error: /);
+      expect(await s.read('ops')).toBe('x');
+    }));
+
+  it('throws WriteError (create-folder), not FileExistsError, if the direct parent folder is a file', () =>
+    withTmp(async (dir) => {
+      const s = new NodeFsStorage(dir);
+      await s.writeNew('ops', 'x');
+      // On Linux and macOS, mkdir gives EEXIST here: the same code as a file that exists. The engine must not retry on it.
+      const e = await s.writeNew('ops/1.json', 'y').catch((err: unknown) => err);
+      expect(e).toBeInstanceOf(WriteError);
+      expect(e).not.toBeInstanceOf(FileExistsError);
+      expect((e as WriteError).step).toBe('create-folder');
+      expect((e as WriteError).path).toBe('ops/1.json');
+      expect(await s.read('ops')).toBe('x');
     }));
 
   it('throws WriteError (create) if the open fails, and FileExistsError if the file exists', () =>

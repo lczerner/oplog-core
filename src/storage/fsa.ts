@@ -8,14 +8,24 @@ type Dir = FileSystemDirectoryHandle;
 export class FsaStorage implements Storage {
   constructor(readonly root: Dir) {}
 
-  private async dir(path: string, create = false): Promise<Dir | null> {
+  /** Opens a folder. Returns null if the folder does not exist, if a part of the path is a file, or if the browser gives a different error. */
+  private async dir(path: string): Promise<Dir | null> {
     let d = this.root;
     for (const part of path.split('/').filter(Boolean)) {
       try {
-        d = await d.getDirectoryHandle(part, { create });
+        d = await d.getDirectoryHandle(part);
       } catch {
         return null;
       }
+    }
+    return d;
+  }
+
+  /** Opens a folder and creates the missing folders. Throws the original error. */
+  private async mkdirs(path: string): Promise<Dir> {
+    let d = this.root;
+    for (const part of path.split('/').filter(Boolean)) {
+      d = await d.getDirectoryHandle(part, { create: true });
     }
     return d;
   }
@@ -118,8 +128,12 @@ export class FsaStorage implements Storage {
 
   private async writeUnlocked(path: string, data: Uint8Array): Promise<void> {
     const i = path.lastIndexOf('/');
-    const d = await this.dir(path.slice(0, Math.max(i, 0)), true);
-    if (!d) throw new Error(`cannot create folder for ${path}`);
+    let d: Dir;
+    try {
+      d = await this.mkdirs(path.slice(0, Math.max(i, 0)));
+    } catch (e) {
+      throw new WriteError(path, 'create-folder', e);
+    }
     const name = path.slice(i + 1);
     try {
       await d.getFileHandle(name);

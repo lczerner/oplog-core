@@ -93,7 +93,7 @@ export class NodeFsStorage implements Storage {
    * Creates a new file with `wx`. The write is not atomic for a reader: a reader can see
    * a partial file while the write continues. The engine reads a file with a parse error
    * again in a quick scan.
-   * If a step fails, the adapter throws WriteError with the step `create`, `write` or `close`.
+   * If a step fails, the adapter throws WriteError with the step `create-folder`, `create`, `write` or `close`.
    * If the write fails, an empty or partial file can stay. The adapter does not delete it.
    * Between the failure and a delete by path, a different writer can put its op at this path.
    * The delete then removes that op. For op and checkpoint files, the engine skips such a file.
@@ -102,7 +102,11 @@ export class NodeFsStorage implements Storage {
   async writeNewBytes(path: string, data: Uint8Array): Promise<void> {
     checkPath(path);
     const full = join(this.root, path);
-    await mkdir(dirname(full), { recursive: true });
+    try {
+      await mkdir(dirname(full), { recursive: true });
+    } catch (e) {
+      throw new WriteError(path, 'create-folder', e);
+    }
     let fh: FileHandle;
     try {
       fh = await open(full, 'wx'); // fails if the file exists

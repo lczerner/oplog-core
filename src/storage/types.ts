@@ -16,13 +16,15 @@ export class FileExistsError extends Error {
 
 /**
  * The step of `writeNew()` or `writeNewBytes()` that failed:
+ * - `create-folder`: the adapter could not create a parent folder. `path` is the path of the file.
+ *   No file stays. Parent folders that the adapter created before the failure can stay.
  * - `create`: the adapter could not create the empty file.
  * - `open-writable`: the empty file exists, but the adapter could not open it for the write (browser only).
  * - `write`: the adapter could not write the data.
  * - `close`: the adapter could not close the file. In the browser, close() moves the swap
  *   file over the target. In Node, the content can be complete.
  */
-export type WriteStep = 'create' | 'open-writable' | 'write' | 'close';
+export type WriteStep = 'create-folder' | 'create' | 'open-writable' | 'write' | 'close';
 
 /** Gives "<name>: <message>" of an error, or the text of a different value. Never throws. */
 function describeCause(cause: unknown): string {
