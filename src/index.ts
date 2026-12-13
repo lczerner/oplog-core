@@ -3,6 +3,7 @@
 // Browser-safe entry point. The Node fs adapter is in "oplog-core/node-fs".
 export * from './canonical';
 export * from './crypto';
+export * from './diag';
 export * from './domain';
 export * from './encoding';
 export * from './engine';

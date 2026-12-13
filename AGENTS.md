@@ -50,6 +50,7 @@ The known-answer tests in `test/unit/master-key.test.ts` protect the key derivat
 | `src/engine.ts` | Scan, incremental replay, write, checkpoints, cache, trust root | [docs/engine.md](docs/engine.md) |
 | `src/crypto.ts` | Ed25519 checks, master key file, app keys, AES-GCM | [docs/keys.md](docs/keys.md) |
 | `src/enrollment.ts` | Access requests of new users | [docs/keys.md](docs/keys.md) |
+| `src/diag.ts` | Error reports: entries, outbox, signed report files in `diag/`, reader | [docs/diag.md](docs/diag.md) |
 | `src/ids.ts` | UUIDv7 and name-based IDs | |
 | `src/encoding.ts` | UTF-8, hex, base64url, base32 | |
 | `src/storage/` | `Storage` interface and the adapters `fsa`, `memory`, `node-fs` | [docs/storage.md](docs/storage.md) |

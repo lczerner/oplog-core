@@ -7,6 +7,8 @@ export const KEY_ID_RE = /^k[a-z2-7]{24}$/;
 export const OP_FILE_RE = /^(\d{10})\.json$/;
 export const TRUST_ROOT_PATH = 'app/trust-root.json';
 export const ENROLL_DIR = 'enroll';
+/** The folder of the error reports (diag.ts). The scan and the replay do not read it. */
+export const DIAG_DIR = 'diag';
 
 export type FileKind = 'ops' | 'checkpoints';
 

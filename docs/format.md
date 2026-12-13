@@ -9,7 +9,10 @@ This file is the specification of the files in the shared folder. A change of th
 <scopeDir>/checkpoints/<keyId>/<seq 10 digits>.json
 app/trust-root.json
 enroll/<name>-<keyIdShort>.json
+diag/<keyId>/<uuidv7>.json
 ```
+
+`diag/` holds error reports ([diag.md](diag.md)). They are not ops: the scan and the replay do not read them.
 
 The domain maps each scope to its folder (`Domain.scopeDir`). See [domain.md](domain.md).
 
